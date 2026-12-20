@@ -83,10 +83,6 @@ object RadioBrowserApi {
             val language = obj.optString("language").lowercase()
             val tags = obj.optString("tags").lowercase()
             val country = obj.optString("country")
-            // 2026-12-20 哥哥定：只要国内直连，需要代理/地域限制的台不要拉进来。
-            // 只收国内台（countrycode=CN，兜底 country=China），境外台一律不进。
-            val countryCode = obj.optString("countrycode").uppercase()
-            if (countryCode != "CN" && country != "China") return null
             // 新闻台一律不要（2026-12-07 用户要求过滤新闻）：
             // 只看 tags 不够——CCTV-13 新闻 tags 为空、环球资讯 tags 只有 "radio"，
             // 靠 tags 的 isNonMusicTags 根本拦不住，所以台名也要查。
@@ -95,8 +91,10 @@ object RadioBrowserApi {
             // 其他分类（2026-12-18 哥哥定）：只放故事/相声/情感 + 4 个国语新闻台，其余不要加。
             // 注意 tags 里 "storytelling" 本身在 NON_MUSIC_TAGS 里，所以必须先判其他、
             // 再走下面的 isNonMusicTags，否则故事台会被当非音乐台丢掉。
-            // 国内台已在上面过滤；其他分类只收故事/相声/情感。
-            val isChinese = true
+            // 只收中文台（语言中文/粤语，或国家是中国/香港/台湾），外语故事台不收。
+            val isChinese = language.contains("chinese") || language.contains("cantonese") ||
+                language.contains("mandarin") ||
+                country == "China" || country == "Hong Kong" || country == "Taiwan"
             val isOther = isChinese && isOtherAllowed(name) &&
                 tagList.none { it in MUSIC_TAGS }
             if (isOther) {
@@ -111,8 +109,19 @@ object RadioBrowserApi {
             // （news/talk/sports/宗教等）且没有任何音乐标签 → 丢弃。
             // tags 为空 → 保留（tags 稀疏，不能靠猜删台）——但新闻台已在上面按台名拦过。
             if (isNonMusicTags(tags)) return null
-            // 分类只剩中文 / 其他（2026-12-20 只留国内直连，日韩/欧美取消）。
-            val category = Station.CAT_MANDARIN
+            // 分类（2026-12-06 定，2026-12-07 取消纯音乐，2026-12-07 国语改名中文）：中文 / 日韩 / 欧美 / 其他。
+            // 器乐/古典/爵士等不再单分一类，按语言/国家归类；中文含粤语 + 海外华语；其余归欧美。
+            val category = when {
+                language.contains("japanese") || language.contains("korean") ||
+                    tags.contains("j-pop") || tags.contains("jpop") ||
+                    tags.contains("k-pop") || tags.contains("kpop") ||
+                    tags.contains("anime") -> Station.CAT_JP_KR
+                language.contains("cantonese") || language.contains("chinese") ||
+                    tags.contains("cantonese") || tags.contains("mandopop") ||
+                    tags.contains("c-pop") -> Station.CAT_MANDARIN
+                country == "China" || country == "Hong Kong" || country == "Taiwan" -> Station.CAT_MANDARIN
+                else -> Station.CAT_WESTERN
+            }
             Station(
                 uuid = uuid,
                 name = name,
@@ -154,16 +163,20 @@ object RadioBrowserApi {
             name.contains("相声") || name.contains("情感")
     }
 
-    /** 新闻白名单已取消（2026-12-20 只留国内直连）：原 4 个境外国语新闻台
-     *  （CAPITAL 958/香港电台普通话台/警察广播电台/中广新闻网）全部下架，
-     *  新闻台一律不加。保留函数供 isNewsStation/isOtherAllowed 共用判断。 */
-    fun isAllowedNewsStation(name: String): Boolean = false
+    /** 新闻白名单（2026-12-18 哥哥定）：只加这 4 个国语新闻台（只国语、不听政治、不要国内的），
+     *  其余新闻台一律不加。繁简/英文异名都认，刷新合并靠台名/流地址去重，不会重复。 */
+    fun isAllowedNewsStation(name: String): Boolean {
+        val n = name.lowercase().replace(" ", "")
+        return n.contains("capital958") || n.contains("普通话台") || n.contains("普通話台") ||
+            n.contains("putonghua") || n.contains("警察广播") || n.contains("警察廣播") ||
+            n.contains("中广新闻") || n.contains("中廣新聞")
+    }
 
     /** 情感白名单（2026-12-18 哥哥定情感类多加几个）：台名不含「情感」二字的这 3 个国语
      *  情感/深夜倾诉/生活谈话台放行进其他，其余不加。刷新合并靠台名/流地址去重。 */
     fun isAllowedEmotionStation(name: String): Boolean {
         val n = name.lowercase().replace(" ", "").replace("·", "")
-        return n.contains("越夜越动听") || n.contains("都市女性广播")
+        return n.contains("越夜越动听") || n.contains("都市女性广播") || n == "988fm"
     }
 
     /** 新闻判断：tags 或台名命中新闻关键词即新闻台。台名也要查——
@@ -230,12 +243,28 @@ object RadioBrowserApi {
         return list.distinctBy { it.uuid }
     }
 
+    /** 拉英文音乐台（取前 100，过滤为音乐类）。 */
+    fun fetchEnglishStations(): List<Station> {
+        val list = parseList(get("/json/stations/bylanguage/english?order=clickcount&reverse=true&limit=100"))
+        return list.distinctBy { it.uuid }
+    }
+
+    /** 拉日韩台：日语 + 韩语 + k-pop / j-pop 标签。 */
+    fun fetchJapaneseKoreanStations(): List<Station> {
+        val list = ArrayList<Station>()
+        list += parseList(get("/json/stations/bylanguage/japanese?order=clickcount&reverse=true&limit=100"))
+        list += parseList(get("/json/stations/bylanguage/korean?order=clickcount&reverse=true&limit=100"))
+        list += parseList(get("/json/stations/bytag/k-pop?order=clickcount&reverse=true&limit=50"))
+        list += parseList(get("/json/stations/bytag/j-pop?order=clickcount&reverse=true&limit=50"))
+        return list.distinctBy { it.uuid }
+    }
+
     /** 拉故事/相声/情感类台（其他分类用）：按标签 + 按台名搜，parseStation 里再归类过滤。 */
     fun fetchOtherStations(): List<Station> {
         val list = ArrayList<Station>()
         list += parseList(get("/json/stations/bytag/crosstalk?order=clickcount&reverse=true&limit=50"))
         list += parseList(get("/json/stations/bytag/storytelling?order=clickcount&reverse=true&limit=100"))
-        for (q in listOf("相声", "评书", "故事", "情感", "越夜越动听", "都市女性")) {
+        for (q in listOf("相声", "评书", "故事", "情感", "越夜越动听", "都市女性", "988")) {
             val enc = URLEncoder.encode(q, "UTF-8")
             list += parseList(get("/json/stations/byname/$enc?order=clickcount&reverse=true&limit=50"))
         }
@@ -246,8 +275,9 @@ object RadioBrowserApi {
     fun fetchAllStations(): List<Station> {
         deadUrls.clear()
         val list = ArrayList<Station>()
-        // 只拉国内台（2026-12-20）：英文/日韩不再拉，parseStation 再按 countrycode=CN 过滤
         list += fetchChineseStations()
+        list += fetchEnglishStations()
+        list += fetchJapaneseKoreanStations()
         list += fetchOtherStations()
         return list.distinctBy { it.uuid }
     }

@@ -154,8 +154,6 @@ class StationRepository(private val context: Context) {
         if (s.urls.any { it.contains("wsSession=") }) return true
         // 其他分类只留故事/相声/情感（2026-12-18）：旧缓存里的文艺/曲艺等台读进来就清掉
         if (s.category == Station.CAT_OTHER && !RadioBrowserApi.isOtherAllowed(s.name)) return true
-        // 2026-12-20 只留国内直连：日韩/欧美分类取消，旧缓存里的境外台清掉
-        if (s.category == Station.CAT_JP_KR || s.category == Station.CAT_WESTERN) return true
         return false
     }
 

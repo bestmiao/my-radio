@@ -101,9 +101,9 @@ class MainActivity : AppCompatActivity() {
         // 2026-12-10 1.0.11 美化：includeFontPadding=false 去掉字体上下多余空白，
         // 字形才真正落在框正中间（不然看着偏上）。
         val chipGroup = findViewById<LinearLayout>(R.id.category_chips)
-        // 2026-12-20 只留国内直连：日韩/欧美分类取消，只剩喜欢/中文/其他
         val categories = listOf(
-            Station.CAT_FAVORITE, Station.CAT_MANDARIN, Station.CAT_OTHER
+            Station.CAT_FAVORITE, Station.CAT_MANDARIN, Station.CAT_JP_KR,
+            Station.CAT_WESTERN, Station.CAT_OTHER
         )
         val density = resources.displayMetrics.density
         for ((i, cat) in categories.withIndex()) {
