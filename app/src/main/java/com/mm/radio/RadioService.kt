@@ -61,7 +61,7 @@ import java.util.Locale
  * 后台播放服务：MediaSessionService + ExoPlayer。
  * - 前台服务 + 媒体通知（MediaSessionService 自动提供），切后台继续播。
  * - 自动换源（全在 Service 里跑，与界面无关，后台/锁屏也一样生效）：
- *   播不了（onPlayerError，或 8 秒内没进 READY）就自动试下一个候选地址；
+ *   播不了（onPlayerError，或 20 秒内没进 READY）先同源退避重连 3 次，再试下一个候选地址；
  *   一个台的全部源都失败 → 自动切到列表里的下一个台继续播；
  *   整张台单都播不了才停，并在通知栏提示“播放已结束”。
  * - 耳机拔出自动暂停（ExoPlayer 的 handleAudioBecomingNoisy）。
@@ -80,6 +80,11 @@ class RadioService : MediaSessionService() {
     private var candidates: List<String> = emptyList()
     private var candidateIndex = 0
     private var readyTimeout: Runnable? = null
+    /** 同源重连（1.0.30）：断流先在同一源退避重连几次，实在不行才换源/换台。 */
+    private var sourceRetryCount = 0
+    private var retryRunnable: Runnable? = null
+    /** 缓冲看门狗（1.0.30）：一直 BUFFERING 又不报错（代理假死）时主动重连。 */
+    private var bufferingWatchdog: Runnable? = null
     private var startTimeMs = 0L
     /** 自动切台链：本轮因“全部源失败”而跳过的台（防整单循环）；手动选台/手动切台时清空。 */
     private val autoFailChain = LinkedHashSet<String>()
@@ -91,6 +96,9 @@ class RadioService : MediaSessionService() {
     /** 断网等待恢复：网络断了且播着的时候进入，等网络回来自动续播（不用打开 APP）。 */
     /** 用户主动暂停（1.0.23）：暂停后任何自动逻辑（封面/ICY 重挂源、换源、超时）都不能把播放顶回来。 */
     private var userPaused = false
+    /** 暂停起始时刻（1.0.30）：暂停久了流连接已死/直播窗口已滑走，恢复时必须重连源。 */
+    private var pausedAtMs = 0L
+    private var reloadingAfterPause = false
     private var waitingForNetwork = false
     /** 断网时播着（用户本意在听）→ 网络回来才自动续播；用户自己暂停/定时停播时为 false。 */
     private var resumeOnReconnect = false
@@ -123,7 +131,9 @@ class RadioService : MediaSessionService() {
         const val EXTRA_CODEC = "codec"
         const val EXTRA_FAVICON = "favicon"
         private const val SLEEP_FADE_MS = 30_000L // 定时关闭最后 30 秒淡出（默认开）
-        private const val READY_TIMEOUT_MS = 8_000L // 8 秒没 READY 就当播不了，换源（用户定：5 秒太紧、15 秒太久，8 秒正好）
+        private const val READY_TIMEOUT_MS = 20_000L // 起播缓冲加大到 10 秒后，慢代理 8 秒不够攒满，放宽到 20 秒再换源
+        private const val MAX_SOURCE_RETRIES = 3 // 同源重连次数（退避 2/5/10 秒），用完才换源
+        private const val BUFFERING_WATCHDOG_MS = 30_000L // 连续缓冲 30 秒还没声音 = 连接假死，重连
         private const val ICY_REVERT_COOLDOWN_MS = 120_000L // 同一 ICY 垃圾标题 120 秒内只处理一次
         private const val CHANNEL_ID = "mxradio_playback" // 播放已结束通知的渠道
         private const val MEDIA_CHANNEL_ID = "mxradio_media" // 媒体卡片渠道（新渠道，避开旧渠道被关/锁屏隐藏）
@@ -153,17 +163,20 @@ class RadioService : MediaSessionService() {
             .setUsage(C.USAGE_MEDIA)
             .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
             .build()
-        // 缓冲加大（2026-12-06 用户要求：播放更流畅，起播慢 1–2 秒可以接受）：
-        // Media3 默认 min/max 50s、起播 2.5s、重缓冲后 5s；这里改成
-        // min 60s / max 120s / 起播 5s / 重缓冲后 10s——网络抖动时不断流。
-        // HLS 直播的实际缓冲还受播放列表窗口限制；MP3/AAC 直播流吃满 120s。
+        // 缓冲再加大（1.0.30 哥哥要求缓冲多一点；此前 min 60s/max 120s/起播 5s/重缓冲 10s，
+        // 开代理仍卡顿断流）：min 180s / max 300s / 起播 10s / 重缓冲后 20s。
+        // 关键补两项：prioritizeTimeOverSizeThresholds + targetBufferBytes——
+        // 不开的话默认按字节上限卡缓冲，高码率台攒不到标称秒数就停下，缓冲等于白设。
+        // HLS 还受播放列表窗口限制，另在 MediaItem 里把直播偏移放宽（见 trySource）。
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                60_000,  // minBufferMs：至少攒 60 秒音频才认为缓冲够
-                120_000, // maxBufferMs：最多攒 120 秒（约 1–5 MB，内存无压力）
-                5_000,   // bufferForPlaybackMs：起播前先攒 5 秒（起播慢约 1–2 秒）
-                10_000   // bufferForPlaybackAfterRebufferMs：卡住后攒够 10 秒再续播
+                180_000, // minBufferMs：至少攒 180 秒音频才认为缓冲够
+                300_000, // maxBufferMs：最多攒 300 秒
+                10_000,  // bufferForPlaybackMs：起播前先攒 10 秒（起播稍慢，换不断流）
+                20_000   // bufferForPlaybackAfterRebufferMs：卡住后攒够 20 秒再续播
             )
+            .setTargetBufferBytes(32 * 1024 * 1024) // 300 秒 × 320kbps ≈ 12MB，给足余量
+            .setPrioritizeTimeOverSizeThresholds(true) // 按秒数攒满，不被字节上限提前截断
             .build()
         // 音量均衡的测量点：TeeAudioProcessor 旁路一份 PCM 给 LoudnessNormalizer 量响度
         val renderersFactory = object : DefaultRenderersFactory(this) {
@@ -232,7 +245,7 @@ class RadioService : MediaSessionService() {
 
             override fun onLost(network: Network) {
                 // 只是记一笔“断网时播着”；真正进等待态由播放器报错/超时那条路决定
-                // （断网瞬间播放器可能还在用 120 秒缓冲继续播，没必要立刻停）。
+                // （断网瞬间播放器可能还在用几分钟缓冲继续播，没必要立刻停）。
                 val p = player
                 if (currentStation != null && p != null &&
                     (p.isPlaying || p.playbackState == Player.STATE_BUFFERING)
@@ -291,6 +304,7 @@ class RadioService : MediaSessionService() {
     private fun enterWaitingForNetwork() {
         val station = currentStation ?: return
         cancelReadyTimeout()
+        cancelRetryAndWatchdog()
         // 先立标记再停播放器：stop() 会触发 onIsPlayingChanged(false)，标记在前才不会被它清掉。
         waitingForNetwork = true
         resumeOnReconnect = true
@@ -368,10 +382,13 @@ class RadioService : MediaSessionService() {
         waitingForNetwork = false
         resumeOnReconnect = false
         userPaused = false // 手动选台 = 明确要播
+        pausedAtMs = 0L
         loudnessNormalizer.reset() // 新台重新量响度，不带上一个台的增益
         currentStation = station
         candidates = station.urls
         candidateIndex = 0
+        sourceRetryCount = 0
+        cancelRetryAndWatchdog()
         // 初始封面：缓存有台 logo 就用台 logo；没有就先用 APP 图标兜底（不留空白），
         // favicon 下载好后再换成台 logo。
         canonicalMetadata = buildMetadata(
@@ -392,10 +409,9 @@ class RadioService : MediaSessionService() {
             ArtworkLoader.load(this, station) { bmp ->
                 if (currentStation?.uuid == station.uuid && bmp != null) {
                     canonicalMetadata = buildMetadata(station, bitmapToPngBytes(bmp))
-                    // Media3 1.4.1 没有 Player.setMediaMetadata：只能把当前源重挂一次，
-                    // 让新元数据（台 logo）进通知/插件。只在 logo 刚下载好时触发一次，
-                    // 缓存命中时不走这里，所以之后切回这个台不会再重启。
-                    if (!userPaused) trySource(candidateIndex) // 暂停中不重挂源，免得把暂停顶掉（1.0.23）
+                    // 1.0.30：不再为封面重挂源——重挂会把已攒的缓冲全丢掉重新缓冲，
+                    // 正是“播着播着卡一下/断流”的来源之一。台 logo 下次选台时自然带上；
+                    // 插件/界面走 ArtworkLoader 缓存，不受影响。
                     RadioWidgetProvider.updateAll(this)
                 }
             }
@@ -604,6 +620,26 @@ class RadioService : MediaSessionService() {
         }
     }
 
+    /**
+     * 恢复播放（1.0.30 修长暂停不播）：短暂停直接 play() 用缓冲续；
+     * 暂停超过 20 秒、或播放器已 IDLE/ENDED（连接被服务端/代理掐了），
+     * 旧源 play() 只会无限缓冲或报错，必须重连当前源。
+     */
+    private fun resumePlayback(p: Player) {
+        val pausedForMs = if (pausedAtMs > 0L) SystemClock.elapsedRealtime() - pausedAtMs else 0L
+        pausedAtMs = 0L
+        val stale = p.playbackState == Player.STATE_IDLE || p.playbackState == Player.STATE_ENDED
+        if ((pausedForMs > 20_000L || stale) && currentStation != null && candidates.isNotEmpty()) {
+            Log.i(TAG, "Resume after ${pausedForMs}ms pause (state=${p.playbackState}), reconnecting source")
+            sourceRetryCount = 0
+            reloadingAfterPause = true
+            trySource(candidateIndex)
+            reloadingAfterPause = false
+        } else {
+            p.play()
+        }
+    }
+
     fun togglePlayPause() {
         // 等待网络时按了播放/暂停：有网就立刻续播，没网就当用户主动停掉（之后不自动续）。
         if (waitingForNetwork) {
@@ -621,11 +657,12 @@ class RadioService : MediaSessionService() {
         if (p.playWhenReady) {
             userPaused = true
             cancelReadyTimeout()
+            cancelRetryAndWatchdog()
             p.pause()
             PlayerState.update { it.copy(isPlaying = false, isBuffering = false) }
         } else if (currentStation != null) {
             userPaused = false
-            p.play()
+            resumePlayback(p)
         }
     }
 
@@ -636,6 +673,8 @@ class RadioService : MediaSessionService() {
 
     fun stop() {
         cancelReadyTimeout()
+        cancelRetryAndWatchdog()
+        sourceRetryCount = 0
         cancelSleepTimer()
         loudnessNormalizer.reset()
         waitingForNetwork = false
@@ -803,6 +842,58 @@ class RadioService : MediaSessionService() {
         }
     }
 
+    /**
+     * 同源退避重连：代理抖动/断流时先在同一地址重连（2/5/10 秒），
+     * 次数用完才换下一个源。以前一报错就换源、源尽就换台，代理一抖就断流切台。
+     */
+    private fun retryOrNextSource(reason: String) {
+        if (userPaused) return
+        if (!isNetworkAvailable() && currentStation != null) {
+            enterWaitingForNetwork()
+            return
+        }
+        if (sourceRetryCount < MAX_SOURCE_RETRIES) {
+            sourceRetryCount++
+            val delayMs = when (sourceRetryCount) { 1 -> 2_000L; 2 -> 5_000L; else -> 10_000L }
+            Log.w(TAG, "$reason; retrying same source ${candidateIndex + 1} " +
+                "($sourceRetryCount/$MAX_SOURCE_RETRIES) in ${delayMs}ms")
+            PlayerState.update { it.copy(isBuffering = true) }
+            cancelRetryAndWatchdog()
+            val r = Runnable {
+                retryRunnable = null
+                if (!userPaused && currentStation != null) trySource(candidateIndex)
+            }
+            retryRunnable = r
+            mainHandler.postDelayed(r, delayMs)
+        } else {
+            Log.w(TAG, "$reason; retries exhausted, trying next source")
+            sourceRetryCount = 0
+            trySource(candidateIndex + 1)
+        }
+    }
+
+    private fun cancelRetryAndWatchdog() {
+        retryRunnable?.let { mainHandler.removeCallbacks(it) }
+        retryRunnable = null
+        bufferingWatchdog?.let { mainHandler.removeCallbacks(it) }
+        bufferingWatchdog = null
+    }
+
+    /** 连续缓冲太久（连接假死、不报错）：主动同源重连，别无限转圈。 */
+    private fun scheduleBufferingWatchdog() {
+        bufferingWatchdog?.let { mainHandler.removeCallbacks(it) }
+        val r = Runnable {
+            bufferingWatchdog = null
+            val p = player ?: return@Runnable
+            if (userPaused || !p.playWhenReady) return@Runnable
+            if (p.playbackState == Player.STATE_BUFFERING) {
+                retryOrNextSource("Buffering watchdog ${BUFFERING_WATCHDOG_MS}ms")
+            }
+        }
+        bufferingWatchdog = r
+        mainHandler.postDelayed(r, BUFFERING_WATCHDOG_MS)
+    }
+
     private fun trySource(index: Int) {
         val p = player ?: return
         if (index >= candidates.size) {
@@ -839,12 +930,21 @@ class RadioService : MediaSessionService() {
         PlayerState.update { it.copy(sourceIndex = index, sourceCount = candidates.size, isBuffering = true) }
         val mediaItem = MediaItem.Builder()
             .setUri(url)
+            // HLS 直播偏移放宽（1.0.30）：默认贴着直播边缘，前面攒不了多少缓冲；
+            // 目标落后直播 60 秒，代理抖动时有得吃。MP3/AAC 直播流不受此项影响。
+            .setLiveConfiguration(
+                MediaItem.LiveConfiguration.Builder()
+                    .setTargetOffsetMs(60_000)
+                    .setMinOffsetMs(30_000)
+                    .setMaxOffsetMs(180_000)
+                    .build()
+            )
             .setMediaMetadata(canonicalMetadata ?: MediaMetadata.Builder().setTitle(currentStation?.name).build())
             .build()
         val httpFactory = DefaultHttpDataSource.Factory()
             .setUserAgent("MusicRadio/1.0")
-            .setConnectTimeoutMs(10_000)
-            .setReadTimeoutMs(15_000)
+            .setConnectTimeoutMs(15_000)
+            .setReadTimeoutMs(45_000) // 读超时放宽：代理慢/抖时 15 秒就报错换源，是断流主因之一
             .setAllowCrossProtocolRedirects(true)
         val source = if (url.contains(".m3u8", ignoreCase = true)) {
             HlsMediaSource.Factory(httpFactory).createMediaSource(mediaItem)
@@ -870,8 +970,7 @@ class RadioService : MediaSessionService() {
                     enterWaitingForNetwork()
                     return@Runnable
                 }
-                Log.w(TAG, "Source ${candidateIndex + 1} not READY in ${READY_TIMEOUT_MS}ms, trying next")
-                trySource(candidateIndex + 1)
+                retryOrNextSource("Source ${candidateIndex + 1} not READY in ${READY_TIMEOUT_MS}ms")
             }
         }
         readyTimeout = r
@@ -933,6 +1032,9 @@ class RadioService : MediaSessionService() {
             when (state) {
                 Player.STATE_READY -> {
                     cancelReadyTimeout()
+                    sourceRetryCount = 0 // 播起来了，同源重连次数清零
+                    bufferingWatchdog?.let { mainHandler.removeCallbacks(it) }
+                    bufferingWatchdog = null
                     // 占位通知与媒体通知同 ID：Media3 已原地替换成大播放器卡片，不能再 cancel，
                     // 否则会把系统媒体卡片一起撤掉（1.0.20 修）。
                     PlayerState.update { it.copy(isPlaying = p.isPlaying, isBuffering = false) }
@@ -940,17 +1042,13 @@ class RadioService : MediaSessionService() {
                 }
                 Player.STATE_BUFFERING -> {
                     PlayerState.update { it.copy(isBuffering = true) }
+                    if (!userPaused && p.playWhenReady) scheduleBufferingWatchdog()
                 }
                 Player.STATE_IDLE, Player.STATE_ENDED -> {
                     if (state == Player.STATE_ENDED) {
                         // 直播流不该结束；当作断流，换源重试（断网了就等网，不换源）
                         if (userPaused) return // 用户暂停后流结束不自动续播（1.0.23）
-                        Log.w(TAG, "Stream ended unexpectedly, trying next source")
-                        if (!isNetworkAvailable() && currentStation != null) {
-                            enterWaitingForNetwork()
-                        } else {
-                            trySource(candidateIndex + 1)
-                        }
+                        retryOrNextSource("Stream ended unexpectedly")
                     }
                 }
             }
@@ -961,8 +1059,15 @@ class RadioService : MediaSessionService() {
             // 通知/媒体卡片/耳机等任何路径的暂停都记下意图，自动逻辑不得顶回来（1.0.23）。
             // 等待网络的 stop() 不算用户暂停；选台/切台会显式清 userPaused。
             if (!waitingForNetwork && currentStation != null) {
+                val wasPaused = userPaused
                 userPaused = !playWhenReady
-                if (userPaused) cancelReadyTimeout()
+                if (userPaused) {
+                    cancelReadyTimeout(); cancelRetryAndWatchdog()
+                    if (pausedAtMs == 0L) pausedAtMs = SystemClock.elapsedRealtime()
+                } else if (wasPaused && !reloadingAfterPause) {
+                    // 通知/锁屏/媒体卡恢复也走这里：长暂停同样重连，别只 play() 卡死
+                    player?.let { resumePlayback(it) }
+                }
             }
             PlayerState.update {
                 it.copy(isPlaying = playWhenReady && player?.isPlaying == true,
@@ -996,7 +1101,8 @@ class RadioService : MediaSessionService() {
                 lastIcyRevertTitle = title
                 lastIcyRevertMs = now
                 Log.i(TAG, "ICY file-tag title '$title' replaced with station name '${station.name}'")
-                if (!userPaused) trySource(candidateIndex) // 暂停中不重挂源（1.0.23）
+                // 1.0.30：播着时不为 ICY 垃圾标题重挂源（丢缓冲断流）；没播起来时才重挂纠正标题
+                if (!userPaused && player?.playbackState != Player.STATE_READY) trySource(candidateIndex)
                 return
             }
             // 当前曲目识别（免费路径：流的 ICY/ID3 标题，不用付费指纹服务）：
@@ -1019,13 +1125,9 @@ class RadioService : MediaSessionService() {
         override fun onPlayerError(error: PlaybackException) {
             Log.w(TAG, "Player error on source ${candidateIndex + 1}: ${error.message}")
             if (userPaused) return // 暂停中报错不自动换源续播（1.0.23）
-            // 断网了就停住等网，不一路换源换台耗掉整张台单。
-            if (!isNetworkAvailable() && currentStation != null) {
-                enterWaitingForNetwork()
-                return
-            }
-            // 自动换下一个源
-            trySource(candidateIndex + 1)
+            // 先同源退避重连（代理抖动多半能自己回来），用完才换源；
+            // 断网则停住等网，不一路换源换台耗掉整张台单。
+            retryOrNextSource("Player error")
         }
     }
 
@@ -1080,6 +1182,7 @@ class RadioService : MediaSessionService() {
 
     override fun onDestroy() {
         cancelReadyTimeout()
+        cancelRetryAndWatchdog()
         cancelSleepTimer()
         unregisterNetworkCallback()
         mediaSession?.release()
