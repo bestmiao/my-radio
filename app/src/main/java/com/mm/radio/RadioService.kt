@@ -38,6 +38,7 @@ import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.session.CommandButton
 import androidx.media3.session.MediaNotification
 import androidx.media3.session.MediaSession
+import androidx.media3.session.MediaStyleNotificationHelper
 import androidx.media3.session.MediaSessionService
 import androidx.media3.session.SessionResult
 import com.google.common.collect.ImmutableList
@@ -514,8 +515,10 @@ class RadioService : MediaSessionService() {
                     IconCompat.createWithResource(this@RadioService, R.drawable.ic_skip_next),
                     "下一台", Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM))
                 .setStyle(
-                    androidx.media.app.NotificationCompat.MediaStyle()
-                        .setMediaSession(mediaSession.platformToken)
+                    // Media3 自带 MediaStyle 直接吃 MediaSession；
+                    // androidx.media 的 setMediaSession 要 MediaSessionCompat.Token，
+                    // 传 platformToken 会 Argument type mismatch（1.0.27 编译报错修）
+                    MediaStyleNotificationHelper.MediaStyle(mediaSession)
                         .setShowActionsInCompactView(0, 1, 2)
                 )
             if (artwork != null) builder.setLargeIcon(artwork)
@@ -536,6 +539,7 @@ class RadioService : MediaSessionService() {
      * 很容易超时，服务直接被系统杀掉。这里一进来就先占一个前台通知，
      * 等播放器 READY、Media3 的媒体通知接手后，再把这个占位通知撤掉。
      */
+    @OptIn(UnstableApi::class)
     private fun promoteToForegroundNow(title: String) {
         try {
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -565,10 +569,7 @@ class RadioService : MediaSessionService() {
                 .setOnlyAlertOnce(true)
                 .setShowWhen(false)
             mediaSession?.let {
-                builder.setStyle(
-                    androidx.media.app.NotificationCompat.MediaStyle()
-                        .setMediaSession(it.platformToken)
-                )
+                builder.setStyle(MediaStyleNotificationHelper.MediaStyle(it))
             }
             startForeground(NOTIFY_ID_FOREGROUND, builder.build())
         } catch (e: Exception) {

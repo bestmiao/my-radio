@@ -15,8 +15,8 @@ android {
         applicationId = "com.mm.radio"
         minSdk = 26
         targetSdk = 35
-        versionCode = 28
-        versionName = "1.0.27"
+        versionCode = 29
+        versionName = "1.0.28"
     }
 
     buildTypes {
@@ -70,5 +70,6 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer:1.7.1")
     implementation("androidx.media3:media3-exoplayer-hls:1.7.1")
     implementation("androidx.media3:media3-session:1.7.1")
-    implementation("androidx.media:media:1.7.0") // MediaStyle 媒体卡片（1.0.27）
+    // MediaStyle 用 media3-session 自带的 MediaStyleNotificationHelper，
+    // 不再引 androidx.media（其 setMediaSession 类型对不上 platformToken）
 }
