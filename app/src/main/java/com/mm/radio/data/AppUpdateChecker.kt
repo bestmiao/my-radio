@@ -35,7 +35,7 @@ object AppUpdateChecker {
     private const val READ_TIMEOUT = 15_000
     private const val FILE_PROVIDER_AUTHORITY = "com.mm.radio.fileprovider"
 
-    private data class Release(val tag: String, val apkUrl: String)
+    private data class Release(val tag: String, val version: String, val apkUrl: String)
 
     /** 在 MainActivity 启动时调用；全部后台执行，失败静默。 */
     fun check(activity: Activity) {
@@ -48,7 +48,7 @@ object AppUpdateChecker {
                 // 只有拿到 API 的明确答复才记时间，失败不记，下次启动再试
                 prefs.edit().putLong(KEY_LAST_CHECK, System.currentTimeMillis()).apply()
                 val current = currentVersion(activity) ?: return@Thread
-                val latest = release.tag.trim().removePrefix("v").trim()
+                val latest = release.version
                 if (latest.isEmpty() || !isNewer(latest, current)) return@Thread
                 if (prefs.getString(KEY_DISMISSED, null) == release.tag) return@Thread
                 activity.runOnUiThread { showUpdateDialog(activity, prefs, release, current) }
@@ -78,6 +78,9 @@ object AppUpdateChecker {
             val obj = JSONObject(json)
             val tag = obj.optString("tag_name").trim()
             if (tag.isEmpty()) return null
+            // Release 标题写对了版本号时优先用标题：曾有 tag 误写成 10.30（标题 1.0.30），
+            // 只认 tag 会把 1.0.30 误判成比 1.0.31 还新，天天弹更新。
+            val version = parseVersion(obj.optString("name")) ?: parseVersion(tag) ?: return null
             val assets = obj.optJSONArray("assets") ?: return null
             var apkUrl: String? = null
             for (i in 0 until assets.length()) {
@@ -88,7 +91,7 @@ object AppUpdateChecker {
                 }
             }
             if (apkUrl.isNullOrEmpty()) return null
-            Release(tag, apkUrl)
+            Release(tag, version, apkUrl)
         } catch (e: Exception) {
             Log.w(TAG, "fetchLatestRelease failed: ${e.message}")
             null
@@ -111,6 +114,12 @@ object AppUpdateChecker {
             Log.w(TAG, "currentVersion failed: ${e.message}")
             null
         }
+    }
+
+    /** 从标题/tag 里提取三段版本号（如 1.0.31、v1.0.31）；提不到返回 null。 */
+    fun parseVersion(raw: String?): String? {
+        val m = Regex("""v?(\d+)\.(\d+)\.(\d+)""").find(raw?.trim().orEmpty()) ?: return null
+        return "${m.groupValues[1]}.${m.groupValues[2]}.${m.groupValues[3]}"
     }
 
     /** 语义比较：1.0.6 > 1.0.5；数字相等时带 -beta 这类后缀的算更旧。 */
@@ -137,7 +146,7 @@ object AppUpdateChecker {
     ) {
         MaterialAlertDialogBuilder(activity)
             .setTitle("发现新版本")
-            .setMessage("MX ${release.tag} 已发布，当前版本 $current，是否现在更新？")
+            .setMessage("MX ${release.version} 已发布，当前版本 $current，是否现在更新？")
             .setPositiveButton("更新") { _, _ -> downloadAndInstall(activity, release) }
             .setNegativeButton("以后说") { _, _ ->
                 // 记住这个版本不再提示；有更新的版本再弹
