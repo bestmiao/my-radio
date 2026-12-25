@@ -1,14 +1,22 @@
 package com.mm.radio.data
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.util.Log
-import android.widget.Toast
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.TextView
 import androidx.core.content.FileProvider
-import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.File
@@ -18,11 +26,12 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 /**
- * 应用内自动更新（2026-12-07 用户要求）：
- * 启动时最多每天检查一次 GitHub bestmiao/my-radio 的最新 Release；
- * 有新版就弹更新对话框，点“更新”下载 APK 并调用系统安装。
- * 任何网络/API 失败都静默，不弹窗，下次启动再试。
- * 注意：首个带自动更新的 Release 就是 1.0.5 本身，无法对真实 Release 做端到端验证。
+ * 应用内自动更新（2026-12-25 哥哥定版）：
+ * 只看 GitHub bestmiao/my-radio 的最新 Release（/releases/latest），三段版本号判定，
+ * 旧版/同版不更新；有新版后台静默下载 APK（不弹窗、不打扰播放），
+ * 下载完成并校验包名/版本后才弹窗「新版本已下载，是否安装？」，
+ * 按钮「以后 / 安装」等宽；点以后记住该版本不再弹，更新的版本再弹。
+ * 任何网络/API/下载失败都静默，下次启动再试。
  */
 object AppUpdateChecker {
     private const val TAG = "AppUpdateChecker"
@@ -37,7 +46,17 @@ object AppUpdateChecker {
 
     private data class Release(val tag: String, val version: String, val apkUrl: String)
 
-    /** 在 MainActivity 启动时调用；全部后台执行，失败静默。 */
+    /** 更新决策：只有最新版严格大于当前版、且没被点过「以后」才下载。 */
+    enum class Decision { NO_UPDATE, DISMISSED, DOWNLOAD }
+
+    fun decide(latest: String?, current: String?, dismissed: String?): Decision {
+        if (latest.isNullOrEmpty() || current.isNullOrEmpty()) return Decision.NO_UPDATE
+        if (!isNewer(latest, current)) return Decision.NO_UPDATE
+        if (dismissed == latest) return Decision.DISMISSED
+        return Decision.DOWNLOAD
+    }
+
+    /** 在 MainActivity 启动时调用；全部后台执行，失败静默，不打扰播放。 */
     fun check(activity: Activity) {
         Thread {
             try {
@@ -45,20 +64,35 @@ object AppUpdateChecker {
                 val lastCheck = prefs.getLong(KEY_LAST_CHECK, 0)
                 if (System.currentTimeMillis() - lastCheck < CHECK_INTERVAL_MS) return@Thread
                 val release = fetchLatestRelease() ?: return@Thread
-                // 只有拿到 API 的明确答复才记时间，失败不记，下次启动再试
-                prefs.edit().putLong(KEY_LAST_CHECK, System.currentTimeMillis()).apply()
                 val current = currentVersion(activity) ?: return@Thread
-                val latest = release.version
-                if (latest.isEmpty() || !isNewer(latest, current)) return@Thread
-                if (prefs.getString(KEY_DISMISSED, null) == release.tag) return@Thread
-                activity.runOnUiThread { showUpdateDialog(activity, prefs, release, current) }
+                when (decide(release.version, current, prefs.getString(KEY_DISMISSED, null))) {
+                    Decision.NO_UPDATE, Decision.DISMISSED -> {
+                        // 已确认无需更新，记时间，每天最多查一次
+                        prefs.edit().putLong(KEY_LAST_CHECK, System.currentTimeMillis()).apply()
+                        return@Thread
+                    }
+                    Decision.DOWNLOAD -> Unit
+                }
+                // 静默下载：不弹窗、不 Toast，下载完校验通过才问装不装
+                val file = downloadSilently(activity, release) ?: return@Thread
+                if (!isValidApk(activity, file, release.version)) {
+                    file.delete()
+                    Log.w(TAG, "downloaded apk invalid, discarded")
+                    return@Thread
+                }
+                prefs.edit().putLong(KEY_LAST_CHECK, System.currentTimeMillis()).apply()
+                activity.runOnUiThread {
+                    if (!activity.isFinishing && !activity.isDestroyed) {
+                        showInstallDialog(activity, prefs, release, file)
+                    }
+                }
             } catch (e: Exception) {
                 Log.w(TAG, "update check failed: ${e.message}")
             }
         }.start()
     }
 
-    /** 查 GitHub 最新 Release；tag 如 v1.0.5 或 1.0.5 都接受；取第一个 .apk 附件。 */
+    /** 只查最新 Release；取第一个 .apk 附件。 */
     private fun fetchLatestRelease(): Release? {
         var conn: HttpURLConnection? = null
         return try {
@@ -79,7 +113,7 @@ object AppUpdateChecker {
             val tag = obj.optString("tag_name").trim()
             if (tag.isEmpty()) return null
             // Release 标题写对了版本号时优先用标题：曾有 tag 误写成 10.30（标题 1.0.30），
-            // 只认 tag 会把 1.0.30 误判成比 1.0.31 还新，天天弹更新。
+            // 只认 tag 会把 1.0.30 误判成比 1.0.31 还新，天天弹更新（1.0.32 防误弹逻辑）。
             val version = parseVersion(obj.optString("name")) ?: parseVersion(tag) ?: return null
             val assets = obj.optJSONArray("assets") ?: return null
             var apkUrl: String? = null
@@ -97,6 +131,51 @@ object AppUpdateChecker {
             null
         } finally {
             conn?.disconnect()
+        }
+    }
+
+    /** 静默下载到 cacheDir/updates；已下好且校验过的同版本直接复用，不重复下载。 */
+    private fun downloadSilently(activity: Activity, release: Release): File? {
+        val dir = File(activity.cacheDir, "updates").apply { mkdirs() }
+        val file = File(dir, "mx-${release.version}.apk")
+        if (file.exists() && isValidApk(activity, file, release.version)) return file
+        val part = File(dir, "mx-${release.version}.apk.part")
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(release.apkUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                setRequestProperty("User-Agent", "MX")
+                connectTimeout = CONNECT_TIMEOUT
+                readTimeout = 60_000
+                instanceFollowRedirects = true
+            }
+            if (conn.responseCode != HttpURLConnection.HTTP_OK) {
+                throw Exception("HTTP ${conn.responseCode}")
+            }
+            conn.inputStream.use { input ->
+                FileOutputStream(part).use { out -> input.copyTo(out) }
+            }
+            if (file.exists()) file.delete()
+            if (!part.renameTo(file)) throw Exception("rename failed")
+            file
+        } catch (e: Exception) {
+            Log.w(TAG, "silent download failed: ${e.message}")
+            part.delete()
+            null
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    /** 校验下载的确实是本应用的该版本 APK，防下到残包/错包还弹窗。 */
+    private fun isValidApk(context: Context, file: File, version: String): Boolean {
+        if (!file.exists() || file.length() <= 0) return false
+        return try {
+            @Suppress("DEPRECATION")
+            val info = context.packageManager.getPackageArchiveInfo(file.absolutePath, 0)
+            info != null && info.packageName == context.packageName && info.versionName == version
+        } catch (e: Exception) {
+            false
         }
     }
 
@@ -122,7 +201,7 @@ object AppUpdateChecker {
         return "${m.groupValues[1]}.${m.groupValues[2]}.${m.groupValues[3]}"
     }
 
-    /** 语义比较：1.0.6 > 1.0.5；数字相等时带 -beta 这类后缀的算更旧。 */
+    /** 语义比较：1.0.6 > 1.0.5；数字相等时带 -beta 这类后缀的算更旧；同版不算新。 */
     fun isNewer(latest: String, current: String): Boolean {
         val l = latest.split(".", "-")
         val c = current.split(".", "-")
@@ -138,56 +217,75 @@ object AppUpdateChecker {
         return false
     }
 
-    private fun showUpdateDialog(
+    /** 下载完成弹窗（效果图定版）：「以后 / 安装」等宽，点以后该版本不再弹。 */
+    private fun showInstallDialog(
         activity: Activity,
         prefs: SharedPreferences,
         release: Release,
-        current: String,
+        file: File,
     ) {
-        MaterialAlertDialogBuilder(activity)
-            .setTitle("发现新版本")
-            .setMessage("MX ${release.version} 已发布，当前版本 $current，是否现在更新？")
-            .setPositiveButton("更新") { _, _ -> downloadAndInstall(activity, release) }
-            .setNegativeButton("以后说") { _, _ ->
-                // 记住这个版本不再提示；有更新的版本再弹
-                prefs.edit().putString(KEY_DISMISSED, release.tag).apply()
-            }
-            .setCancelable(true)
-            .show()
-    }
+        fun dp(v: Int): Int = TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), activity.resources.displayMetrics
+        ).toInt()
 
-    private fun downloadAndInstall(activity: Activity, release: Release) {
-        Toast.makeText(activity, "正在下载更新…", Toast.LENGTH_SHORT).show()
-        Thread {
-            try {
-                val dir = File(activity.cacheDir, "updates").apply { mkdirs() }
-                val file = File(dir, "mx-${release.tag}.apk")
-                var conn: HttpURLConnection? = null
-                try {
-                    conn = (URL(release.apkUrl).openConnection() as HttpURLConnection).apply {
-                        requestMethod = "GET"
-                        setRequestProperty("User-Agent", "MX")
-                        connectTimeout = CONNECT_TIMEOUT
-                        readTimeout = 60_000
-                        instanceFollowRedirects = true
-                    }
-                    if (conn.responseCode != HttpURLConnection.HTTP_OK) {
-                        throw Exception("HTTP ${conn.responseCode}")
-                    }
-                    conn.inputStream.use { input ->
-                        FileOutputStream(file).use { out -> input.copyTo(out) }
-                    }
-                } finally {
-                    conn?.disconnect()
-                }
-                activity.runOnUiThread { installApk(activity, file) }
-            } catch (e: Exception) {
-                Log.w(TAG, "download failed: ${e.message}")
-                activity.runOnUiThread {
-                    Toast.makeText(activity, "更新下载失败，请稍后再试", Toast.LENGTH_SHORT).show()
-                }
+        val root = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(24), dp(24), dp(20))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(16).toFloat()
+                setColor(Color.parseColor("#12263F"))
+                setStroke(dp(1), Color.parseColor("#2E5F8A"))
             }
-        }.start()
+        }
+        root.addView(TextView(activity).apply {
+            text = "新版本已下载\n是否安装？"
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+            typeface = Typeface.DEFAULT_BOLD
+        })
+        root.addView(TextView(activity).apply {
+            text = "MX ${release.version} · 后台静默下载完成"
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor("#9FC3E8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setPadding(0, dp(10), 0, dp(18))
+        })
+
+        val dialog = AlertDialog.Builder(activity).setView(root).setCancelable(false).create()
+
+        val row = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        fun button(label: String, filled: Boolean, onClick: () -> Unit): Button =
+            Button(activity).apply {
+                text = label
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+                isAllCaps = false
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(12).toFloat()
+                    if (filled) setColor(Color.parseColor("#1E90FF"))
+                    else {
+                        setColor(Color.parseColor("#1B3A5C"))
+                        setStroke(dp(1), Color.parseColor("#4A7CA5"))
+                    }
+                }
+                setTextColor(Color.WHITE)
+                layoutParams = LinearLayout.LayoutParams(0, dp(48), 1f).apply {
+                    if (filled) marginStart = dp(6) else marginEnd = dp(6)
+                }
+                setOnClickListener { onClick() }
+            }
+        row.addView(button("以后", filled = false) {
+            // 记住这个版本不再弹；有更新的版本再弹
+            prefs.edit().putString(KEY_DISMISSED, release.version).apply()
+            dialog.dismiss()
+        })
+        row.addView(button("安装", filled = true) {
+            dialog.dismiss()
+            installApk(activity, file)
+        })
+        root.addView(row)
+        dialog.show()
+        dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
     }
 
     private fun installApk(activity: Activity, file: File) {

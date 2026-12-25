@@ -5,7 +5,8 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <group android:scaleX="0.95" android:scaleY="0.95" android:pivotX="54" android:pivotY="54">
+    <!-- 字形原始 bbox 中心 (55.62, 48.08)，缩放后平移回画布中心 (54, 54)，字体严格居中 -->
+    <group android:scaleX="0.95" android:scaleY="0.95" android:pivotX="54" android:pivotY="54" android:translateX="-1.54" android:translateY="5.63">
     <path android:fillColor="#12325E" android:pathData="M19.967 32.337H30.303L37.475 49.191L44.689 32.337H55.004V63.83H47.326V40.795L40.07 57.776H34.923L27.666 40.795V63.83H19.967Z" />
     <path android:fillColor="#12325E" android:pathData="M80.338 47.756 91.264 63.83H82.805L75.444 53.072L68.145 63.83H59.645L70.571 47.756L60.066 32.337H68.546L75.444 42.483L82.32 32.337H90.842Z" />
     </group>
