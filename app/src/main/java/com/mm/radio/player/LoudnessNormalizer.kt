@@ -46,23 +46,26 @@ class LoudnessNormalizer(
         when (encoding) {
             C.ENCODING_PCM_16BIT -> {
                 val view = buffer.duplicate().order(ByteOrder.LITTLE_ENDIAN)
-                while (view.remaining() >= 2) {
+                // 1.0.33：每 4 个采样抽 1 个量响度，音频线程 CPU 降到 1/4，RMS 估计足够准
+                while (view.remaining() >= 8) {
                     val s = view.short / 32768.0
                     sumSquares += s * s
                     sampleCount++
+                    view.position(view.position() + 6)
                 }
             }
             C.ENCODING_PCM_FLOAT -> {
                 val view = buffer.duplicate().order(ByteOrder.LITTLE_ENDIAN)
-                while (view.remaining() >= 4) {
+                while (view.remaining() >= 16) {
                     val s = view.float.toDouble()
                     sumSquares += s * s
                     sampleCount++
+                    view.position(view.position() + 12)
                 }
             }
             else -> return
         }
-        val window = (sampleRateHz.toLong() * channelCount.coerceAtLeast(1)) / 2 // 约 0.5 秒
+        val window = (sampleRateHz.toLong() * channelCount.coerceAtLeast(1)) / 8 // 抽样后约 0.5 秒（1.0.33）
         if (window <= 0 || sampleCount < window) return
 
         val rms = sqrt(sumSquares / sampleCount)

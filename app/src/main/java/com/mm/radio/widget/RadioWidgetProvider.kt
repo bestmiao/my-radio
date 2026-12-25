@@ -60,7 +60,7 @@ class RadioWidgetProvider : AppWidgetProvider() {
                     if (state.isPlaying) R.drawable.ic_pause else R.drawable.ic_play
                 )
                 // 封面：缓存命中直接用；未命中先用 APP 图标，下载好再刷一次
-                val cached = ArtworkLoader.getCached(context, station)
+                val cached = ArtworkLoader.peekMemory(station)
                 if (cached != null) {
                     views.setImageViewBitmap(R.id.widget_artwork, cached)
                 } else {

@@ -149,7 +149,7 @@ class RadioService : MediaSessionService() {
         private const val SLEEP_FADE_MS = 30_000L // 定时关闭最后 30 秒淡出（默认开）
         private const val READY_TIMEOUT_MS = 20_000L // 起播缓冲加大到 10 秒后，慢代理 8 秒不够攒满，放宽到 20 秒再换源
         private const val MAX_SOURCE_RETRIES = 3 // 同源重连次数（退避 2/5/10 秒），用完才换源
-        private const val BUFFERING_WATCHDOG_MS = 30_000L // 连续缓冲 30 秒且缓冲没进展 = 连接假死，重连
+        private const val BUFFERING_WATCHDOG_MS = 15_000L // 连续缓冲 15 秒且缓冲没进展 = 连接假死，重连（1.0.33 由 30 秒缩短）
         private const val WAITING_POLL_MS = 15_000L // 等网轮询间隔
         private const val WAITING_UNVALIDATED_MS = 45_000L // 有网但没校验满 45 秒也试续播
         private const val FOCUS_POLL_MS = 15_000L // 焦点暂停后轮询别的 APP 还在不在播
@@ -192,8 +192,10 @@ class RadioService : MediaSessionService() {
             .setBufferDurationsMs(
                 180_000, // minBufferMs：至少攒 180 秒音频才认为缓冲够
                 300_000, // maxBufferMs：最多攒 300 秒
-                10_000,  // bufferForPlaybackMs：起播前先攒 10 秒（起播稍慢，换不断流）
-                20_000   // bufferForPlaybackAfterRebufferMs：卡住后攒够 20 秒再续播
+                3_000,   // bufferForPlaybackMs：起播先攒 3 秒（1.0.33 播放卡顿优化：直播流实时推送，
+                         // 攒 10 秒要等 10 秒才出声；3 秒垫底足够，min 180s 仍在后台尽量攒）
+                4_000    // bufferForPlaybackAfterRebufferMs：卡住后攒够 4 秒就续播（原 20 秒是卡顿主因：
+                         // 直播流补缓冲的速度就是实时速度，攒 20 秒等于每次卡顿静默约 20 秒）
             )
             .setTargetBufferBytes(32 * 1024 * 1024) // 300 秒 × 320kbps ≈ 12MB，给足余量
             .setPrioritizeTimeOverSizeThresholds(true) // 按秒数攒满，不被字节上限提前截断
@@ -944,9 +946,14 @@ class RadioService : MediaSessionService() {
     }
 
     /** APP 图标的 PNG 字节（兜底封面）。 */
+    @Volatile
+    private var cachedAppIconBytes: ByteArray? = null
+
     private fun appIconBytes(): ByteArray? {
+        // 1.0.33：APP 图标 PNG 字节只压一次，别每次切台都在主线程解码+压缩
+        cachedAppIconBytes?.let { return it }
         val bmp = ArtworkLoader.appIconBitmap(this) ?: return null
-        return bitmapToPngBytes(bmp)
+        return bitmapToPngBytes(bmp)?.also { cachedAppIconBytes = it }
     }
 
     private fun bitmapToPngBytes(bmp: Bitmap): ByteArray? {
@@ -982,7 +989,7 @@ class RadioService : MediaSessionService() {
         }
         if (sourceRetryCount < MAX_SOURCE_RETRIES) {
             sourceRetryCount++
-            val delayMs = when (sourceRetryCount) { 1 -> 2_000L; 2 -> 5_000L; else -> 10_000L }
+            val delayMs = when (sourceRetryCount) { 1 -> 1_000L; 2 -> 3_000L; else -> 6_000L } // 1.0.33 退避缩短：抖动恢复快，静默更短
             Log.w(TAG, "$reason; retrying same source ${candidateIndex + 1} " +
                 "($sourceRetryCount/$MAX_SOURCE_RETRIES) in ${delayMs}ms")
             PlayerState.update { it.copy(isBuffering = true) }
@@ -1094,8 +1101,8 @@ class RadioService : MediaSessionService() {
             .build()
         val httpFactory = DefaultHttpDataSource.Factory()
             .setUserAgent("MusicRadio/1.0")
-            .setConnectTimeoutMs(15_000)
-            .setReadTimeoutMs(45_000) // 读超时放宽：代理慢/抖时 15 秒就报错换源，是断流主因之一
+            .setConnectTimeoutMs(10_000)
+            .setReadTimeoutMs(25_000) // 读超时 25 秒（1.0.33：45 秒太久，连接假死时静默太长；看门狗 15 秒无进展会先重连）
             .setAllowCrossProtocolRedirects(true)
         val source = if (url.contains(".m3u8", ignoreCase = true)) {
             HlsMediaSource.Factory(httpFactory).createMediaSource(mediaItem)

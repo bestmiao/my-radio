@@ -6,6 +6,7 @@ import android.graphics.BitmapFactory
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import android.util.LruCache
 import com.mm.radio.R
 import com.mm.radio.model.Station
 import java.io.File
@@ -32,6 +33,19 @@ object ArtworkLoader {
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
+    // 1.0.33 卡顿优化：台标内存缓存。以前列表每行绑定、播放条每次状态变化都同步
+    // 解码磁盘/assets 图片，主线程被反复占住，滑动和切台都卡。解码一次进内存，
+    // 之后直接拿；上限约 8MB（台标小图，75 个台也装得下）。
+    private val memoryCache = object : LruCache<String, Bitmap>(8 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
+    }
+
+    /** 只看内存缓存（不读磁盘、不解码）：列表绑定等主线程场景用这个，miss 再走 load 异步取。 */
+    fun peekMemory(station: Station): Bitmap? = memoryCache.get(station.uuid)
+
+    // 同一个台同时只下载一次：列表快速滑动时同一行反复绑定，以前会起一堆线程重复下载同一张图
+    private val inFlight = HashSet<String>()
+
     private fun artworkDir(context: Context): File =
         File(context.cacheDir, "artwork").apply { if (!exists()) mkdirs() }
 
@@ -42,15 +56,16 @@ object ArtworkLoader {
 
     /** 同步读缓存（命中返回 Bitmap，未命中返回 null）。先读磁盘缓存，再读 APK 打包的台标。 */
     fun getCached(context: Context, station: Station): Bitmap? {
+        memoryCache.get(station.uuid)?.let { return it }
         val f = cacheFile(context, station)
         if (f.exists()) {
             try {
-                BitmapFactory.decodeFile(f.absolutePath)?.let { return it }
+                BitmapFactory.decodeFile(f.absolutePath)?.let { memoryCache.put(station.uuid, it); return it }
             } catch (e: Exception) {
                 Log.w(TAG, "decode cached artwork failed: ${e.message}")
             }
         }
-        return getBundled(context, station)
+        return getBundled(context, station)?.also { memoryCache.put(station.uuid, it) }
     }
 
     /** APK 里打包的台标（assets/artwork/<uuid>.png）；没有返回 null。 */
@@ -85,15 +100,24 @@ object ArtworkLoader {
         fallbackToAppIcon: Boolean = true,
         onReady: (Bitmap?) -> Unit,
     ) {
-        getCached(context, station)?.let {
+        peekMemory(station)?.let {
             onReady(it)
             return
         }
+        synchronized(inFlight) {
+            if (!inFlight.add(station.uuid)) {
+                // 已有线程在取这个台的图：稍等后从内存缓存拿，拿不到就返回 null 由界面保留字块
+                mainHandler.postDelayed({ onReady(peekMemory(station)) }, 600)
+                return
+            }
+        }
         val appContext = context.applicationContext
         Thread {
-            var bmp: Bitmap? = null
+            try {
+            // 磁盘/assets 解码也放后台，不占主线程（1.0.33）
+            var bmp: Bitmap? = getCached(appContext, station)
             val url = station.favicon.trim()
-            if (url.isNotEmpty()) {
+            if (bmp == null && url.isNotEmpty()) {
                 bmp = downloadBitmap(url, maxDim)
                 if (bmp != null) {
                     val bitmap = bmp
@@ -111,8 +135,12 @@ object ArtworkLoader {
                 // 兜底：APP 图标
                 bmp = appIconBitmap(appContext)?.let { scaleDown(it, maxDim) }
             }
+            if (bmp != null) memoryCache.put(station.uuid, bmp)
             val result = bmp
             mainHandler.post { onReady(result) }
+            } finally {
+                synchronized(inFlight) { inFlight.remove(station.uuid) }
+            }
         }.start()
     }
 

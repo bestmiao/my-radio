@@ -27,11 +27,15 @@ class StationAdapter(
             notifyDataSetChanged()
         }
 
+    // 1.0.33 卡顿优化：播放状态变化只刷新受影响的那一行，不再整表 notifyDataSetChanged
+    // （整表重绑会把可见行台标全部重走一遍，播放/暂停瞬间列表明显卡一下）
     var playingUuid: String? = null
         set(value) {
             if (field != value) {
+                val old = field
                 field = value
-                notifyDataSetChanged()
+                notifyRow(old)
+                notifyRow(value)
             }
         }
 
@@ -39,9 +43,15 @@ class StationAdapter(
         set(value) {
             if (field != value) {
                 field = value
-                notifyDataSetChanged()
+                notifyRow(playingUuid)
             }
         }
+
+    private fun notifyRow(uuid: String?) {
+        if (uuid == null) return
+        val idx = stations.indexOfFirst { it.uuid == uuid }
+        if (idx >= 0) notifyItemChanged(idx)
+    }
 
     /** 图标配色（按台名 hash 取，固定几种柔和色）。 */
     companion object {
@@ -81,7 +91,7 @@ class StationAdapter(
         holder.icon.text = station.iconChar
         holder.icon.setBackgroundColor(colorFor(station.name))
         // 封面：有台 logo 就显示 logo，没有（或还没下载好）就显示彩色字块
-        val cached = ArtworkLoader.getCached(holder.itemView.context, station)
+        val cached = ArtworkLoader.peekMemory(station) // 主线程只看内存，解码走 load 后台（1.0.33）
         if (cached != null) {
             holder.logo.setImageBitmap(cached)
             holder.logo.visibility = View.VISIBLE

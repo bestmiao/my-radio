@@ -251,7 +251,7 @@ class PlayerDetailActivity : AppCompatActivity() {
         // 大封面：有台 logo 就显示 logo，没有就显示彩色字块
         iconView.text = station.iconChar
         iconView.setBackgroundColor(StationAdapter.colorFor(station.name))
-        val cached = ArtworkLoader.getCached(this, station)
+        val cached = ArtworkLoader.peekMemory(station)
         if (cached != null) {
             artworkView.setImageBitmap(cached)
             artworkView.visibility = View.VISIBLE

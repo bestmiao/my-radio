@@ -312,7 +312,7 @@ class MainActivity : AppCompatActivity() {
         nowPlayingBar.visibility = View.VISIBLE
         nowPlayingName.text = station.name
         // 播放条封面：有台 logo 就显示 logo，没有就显示 APP 图标
-        val cachedArt = com.mm.radio.data.ArtworkLoader.getCached(this, station)
+        val cachedArt = com.mm.radio.data.ArtworkLoader.peekMemory(station)
         if (cachedArt != null) {
             nowPlayingArtwork.setImageBitmap(cachedArt)
         } else {

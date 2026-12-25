@@ -20,8 +20,10 @@ class StationRepository(private val context: Context) {
         context.getSharedPreferences("radio_prefs", Context.MODE_PRIVATE)
     private val cacheFile = File(context.filesDir, "stations_cache.json")
 
+    // 1.0.33 卡顿优化：台单进程内共享。以前每次 new Repository 都在主线程重跑一遍
+    // 内置台去重（正则归一化），切上一台/下一台、回前台都卡一下；现在首个实例算好后共享。
     @Volatile
-    var stations: List<Station> = dedupeStations(SeedStations.all) // 内置台也去重（1.0.14）
+    var stations: List<Station> = sharedStations ?: dedupeStations(SeedStations.all).also { sharedStations = it }
         private set
 
     @Volatile
@@ -42,9 +44,20 @@ class StationRepository(private val context: Context) {
 
     /** 启动时调用：先读缓存，再决定是否后台刷新。回调在主线程触发。 */
     fun load(onStationsChanged: () -> Unit) {
-        loadCache()
+        if (cacheLoaded) {
+            onStationsChanged()
+            refreshIfDue(onStationsChanged)
+            return
+        }
+        // 读缓存文件+解析+去重放后台，不占启动主线程（1.0.33）；先用内置台显示
         onStationsChanged()
-        refreshIfDue(onStationsChanged)
+        Thread {
+            loadCache()
+            cacheLoaded = true
+            sharedStations = stations
+            onStationsChanged()
+            refreshIfDue(onStationsChanged)
+        }.start()
     }
 
     /**
@@ -125,6 +138,8 @@ class StationRepository(private val context: Context) {
                 val seeds = SeedStations.all.filterNot { it.uuid in toRemove }
                 val merged = merge(seeds, apiStations)
                 stations = merged
+                sharedStations = merged
+                cacheLoaded = true
                 saveCache(merged)
                 lastUpdated = System.currentTimeMillis()
                 prefs.edit().putLong(KEY_LAST_UPDATED, lastUpdated).apply()
@@ -349,6 +364,13 @@ class StationRepository(private val context: Context) {
 
     companion object {
         private const val TAG = "StationRepository"
+
+        /** 进程内共享的台单（1.0.33）：避免每个 Repository 实例重复去重/读缓存。 */
+        @Volatile
+        private var sharedStations: List<Station>? = null
+
+        @Volatile
+        private var cacheLoaded = false
         private const val KEY_FAVORITES = "favorites"
         private const val KEY_LAST_UPDATED = "last_updated"
         /** 上次刷新时全部候选地址都被 Radio Browser 判定失效的内置台 uuid：连续两次才去掉，避免一次误判删掉好台。 */
